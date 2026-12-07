@@ -1,5 +1,6 @@
 import { aiCommand, setupAiAssistant } from './ai-assistant.js';
 import { setupAdminActions } from './ai-admin-actions.js';
+import { setupWhopReports } from './ai-whop-report.js';
 import { buildAiCommand, setupBuildAi } from './build-ai.js';
 import {
   ActionRowBuilder,
@@ -256,6 +257,14 @@ const aiAdminActions = setupAdminActions({
   getBillyAdminRoleId: () => String(state.aiAssistant?.billyAdminRoleId || ''),
 });
 
+const whopReports = setupWhopReports({
+  client,
+  guildId: CONFIG.guildId,
+  adminIds: String(process.env.AI_ADMIN_USER_IDS || '').split(',').map(x => x.trim()).filter(Boolean),
+  ticketBotId: CONFIG.ticketBotId,
+  paymentLogChannelId: String(process.env.PAYMENT_LOG_CHANNEL_ID || '').trim(),
+});
+
 const inviteSnapshot = new Map();
 let inviteDetectionQueue = Promise.resolve();
 let inviteLeaderboardTimer = null;
@@ -292,6 +301,11 @@ const commands = [
   // /ai is registered globally so it works in DMs AND this guild.
   // Never register a second guild-specific /ai: Discord shows both copies.
   buildAiCommand,
+  new SlashCommandBuilder()
+    .setName('whopbuyers')
+    .setDescription('Private Whop buyer and payment report from payment logs.')
+    .addIntegerOption(o => o.setName('days').setDescription('Days to check (default 21).').setMinValue(1).setMaxValue(90))
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder()
     .setName('lockdown')
     .setDescription('Hide the emergency category from the Customer role.')
@@ -1980,6 +1994,7 @@ client.on('messageCreate', async message => {
   // passing them through the guild automod/censor pipeline.
   if (!message.guild) {
     await logIncomingDM(message).catch(error => console.error('[DM LOG] Incoming DM log failed:', error));
+    if (await whopReports.handleNaturalMessage(message).catch(error => {console.error('[WHOP REPORT] DM request failed:',error);return false;})) return;
     if (await aiAdminActions.handleMessage(message).catch(error => { console.error('[AI ADMIN ACTION] DM handling failed:',error); return false; })) return;
     if (await aiAssistant.handleAdminCorrection(message).catch(error => { console.error('[AI CORRECTION] DM handling failed:',error); return false; })) return;
     await aiAssistant.handleMessage(message).catch(error => console.error('[AI] DM handling failed:', error));
@@ -1988,6 +2003,7 @@ client.on('messageCreate', async message => {
 
   await moderateMessage(message).catch(error => console.error('[AUTOMOD] messageCreate failed:', error));
   if (message.deleted) return;
+  if (await whopReports.handleNaturalMessage(message).catch(error => {console.error('[WHOP REPORT] Guild request failed:',error);return false;})) return;
   // Admin corrections to Billy must be processed before Build/Support handlers
   // discard staff messages. This applies to replies in private ticket channels.
   if (await aiAdminActions.handleMessage(message).catch(error=>{console.error('[AI ADMIN ACTION] Message failed:',error);return false;}))return;
@@ -2142,6 +2158,7 @@ client.on('interactionCreate', async interaction => {
       case 'unlockdown': return handleUnlockdown(interaction);
       case 'baptize': return handleBaptize(interaction);
       case 'purge': return handlePurge(interaction);
+      case 'whopbuyers': return whopReports.handleCommand(interaction);
       case 'warn': return handleWarn(interaction);
       case 'warnings': return handleWarnings(interaction);
       case 'clearwarnings': return handleClearWarnings(interaction);
