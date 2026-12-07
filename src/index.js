@@ -263,6 +263,7 @@ const whopReports = setupWhopReports({
   adminIds: String(process.env.AI_ADMIN_USER_IDS || '').split(',').map(x => x.trim()).filter(Boolean),
   ticketBotId: CONFIG.ticketBotId,
   paymentLogChannelId: String(process.env.PAYMENT_LOG_CHANNEL_ID || '').trim(),
+  getState: () => state, persist: saveState,
 });
 
 const inviteSnapshot = new Map();
@@ -304,7 +305,10 @@ const commands = [
   new SlashCommandBuilder()
     .setName('whopbuyers')
     .setDescription('Private Whop buyer and payment report from payment logs.')
-    .addIntegerOption(o => o.setName('days').setDescription('Days to check (default 21).').setMinValue(1).setMaxValue(90))
+    .addStringOption(o => o.setName('period').setDescription('Last N days (default) or lifetime.')
+      .addChoices({name:'Last N days',value:'days'},{name:'Lifetime (available logs)',value:'lifetime'}))
+    .addIntegerOption(o => o.setName('days').setDescription('Days to check if period is days (default 21).').setMinValue(1).setMaxValue(90))
+    .addIntegerOption(o => o.setName('top').setDescription('Number of highest-paying buyers to list (1–1000, blank means all).').setMinValue(1).setMaxValue(1000))
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   new SlashCommandBuilder()
     .setName('lockdown')
