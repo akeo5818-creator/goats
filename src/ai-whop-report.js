@@ -23,6 +23,9 @@ const FIELDS_METHOD = /^(?:payment method|payment type|method|processor|payment 
 const FIELDS_STATUS = /^(?:status|payment status|transaction status)$/i;
 const FIELDS_DATE = /^(?:paid at|payment date|transaction date|logged at|date)$/i;
 const FIELDS_TXN = /^(?:transaction id|payment id|whop payment id|provider payment id|order id|checkout id|invoice id|details|reference)$/i;
+// Payment-log authors explicitly confirmed by the store administrator.
+// Additional logging bots can be configured through PAYMENT_LOG_AUTHOR_IDS.
+const STORE_PAYMENT_LOG_BOT_IDS = ['1550354001596260482', '1537674871218376744'];
 function clean(v) {return String(v ?? '').replace(/\u200b/g,'').trim();}
 function defang(v) {return clean(v).replace(/@everyone/gi,'@ everyone').replace(/@here/gi,'@ here');}
 function nowUtc(ms) {return new Date(ms).toISOString().replace('T',' ').slice(0,16)+' UTC';}
@@ -177,6 +180,24 @@ export function parseWhopPayment(message, guildId, cutoff, now=Date.now(), appro
   const link=`https://discord.com/channels/${guildId}/${message.channelId}/${message.id}`;
   return {record:{date:stamp,customer,amountCents:price,txnId,uniquePaymentKey:uniquePaymentKey(f),link,sourceMessageId:message.id}};
 }
+// A completed USD log from another method is useful for reconciliation, but
+// MUST NEVER be silently counted as a Whop payment. A Website History Sync
+// label is a source label, NOT proof that the transaction was made via Whop.
+export function parseOtherCompletedUsdPayment(message,guildId,cutoff,now=Date.now(),approvedBotIds=new Set()){
+  if(!message?.author?.bot || !message.id) return null;
+  if(approvedBotIds.size&&!approvedBotIds.has(String(message.author.id)))return null;
+  const f=flatten(message), method=f.field(FIELDS_METHOD),status=f.field(FIELDS_STATUS);
+  if(!method || /\bwhop\b/i.test(method))return null;
+  if(REFUND.test(status)||REFUND.test(f.titles))return null;
+  if(!POSITIVE.test(f.titles) && !POSITIVE.test(f.text) && !/^(?:paid|completed|success|succeeded|successful)$/i.test(status))return null;
+  const price=usd(f.field(FIELDS_AMOUNT)),customer=buyer(f.field(FIELDS_BUYER));
+  if(!customer || price===null)return null;
+  const declared=timestampFromField(f.field(FIELDS_DATE));
+  const stamp=declared??Number(message.createdTimestamp);
+  if(!Number.isFinite(stamp)||stamp<cutoff||stamp>now+2*60*60_000)return null;
+  return {date:stamp,customer,amountCents:price,provider:method,uniquePaymentKey:uniquePaymentKey(f),
+    link:`https://discord.com/channels/${guildId}/${message.channelId}/${message.id}`,sourceMessageId:message.id};
+}
 export function isWhopBuyerRequest(text,channelName=''){
   const raw=clean(text).replace(/^\s*<@!?\d{16,22}>\s*/,'');
   if(!ACTION.test(raw)||!INTENT.test(raw))return false;
@@ -212,9 +233,9 @@ function strongStandaloneRevision(text){
 }
 export async function scanWhopChannel(channel,{days=21,now=Date.now(),maxPages=MAX_PAGES,guildId,approvedBotIds=new Set()}={}){
   const cutoff=days===null ? 0 : now-days*DAY_MS;
-  let before,visited=0,pages=0,ambiguous=0,excluded=0,complete=false,duplicates=0,untrusted=0,websiteSync=0,possibleRepeats=0;
+  let before,visited=0,pages=0,ambiguous=0,excluded=0,complete=false,duplicates=0,untrusted=0,websiteSync=0,possibleRepeats=0,otherDuplicateCount=0;
   let auditTruncated=false;
-  const records=[],audit=[],seenPayments=new Set(),seenCheckoutEvents=new Set();
+  const records=[],otherRecords=[],audit=[],seenPayments=new Set(),seenOtherPayments=new Set(),seenCheckoutEvents=new Set();
   const appendAudit=(msg,reason)=>{
     if(audit.length<MAX_AUDIT_ROWS)audit.push(compactEvidence(msg,guildId,reason));
     else auditTruncated=true;
@@ -235,13 +256,23 @@ export async function scanWhopChannel(channel,{days=21,now=Date.now(),maxPages=M
       const parsed=parseWhopPayment(msg,guildId,cutoff,now,approvedBotIds);
       if(!parsed){
         excluded++;
-        // Website-history logs may be Whop, but cannot be assumed so without a
-        // verified processor marker. Give the owner an evidence link for review.
+        // Retain a separate reconciliation tally for confirmed USD logs from
+        // other methods. These do NOT change the Whop ranking.
+        const other=parseOtherCompletedUsdPayment(msg,guildId,cutoff,now,approvedBotIds);
+        if(other){
+          if(other.uniquePaymentKey && seenOtherPayments.has(other.uniquePaymentKey)){
+            otherDuplicateCount++;
+            appendAudit(msg,'OTHER-METHOD duplicate provider payment ID, counted only once.');
+          } else {
+            if(other.uniquePaymentKey)seenOtherPayments.add(other.uniquePaymentKey);
+            otherRecords.push(other);
+          }
+        }
+        // Website History Sync is not necessarily a payment processor.
         if(paymentLike(msg)){
-          const f=flatten(msg);
-          const method=f.field(FIELDS_METHOD);
+          const f=flatten(msg),method=f.field(FIELDS_METHOD);
           if(/website history sync|website order|website checkout/i.test(method)){
-            websiteSync++;appendAudit(msg,'NOT COUNTED: website history payment method does not identify Whop.');
+            websiteSync++;appendAudit(msg,'NOT COUNTED AS WHOP: website history payment method label does not establish the payment provider. See other-method USD totals.');
           }
         }
         continue;
@@ -273,14 +304,16 @@ export async function scanWhopChannel(channel,{days=21,now=Date.now(),maxPages=M
     before=oldestId;
   }
   records.sort((a,b)=>a.date-b.date);
-  return {records,audit,auditTruncated,untrusted,websiteSync,duplicates,possibleRepeats,visited,pages,ambiguous,excluded,complete,cutoff,now};
+  otherRecords.sort((a,b)=>a.date-b.date);
+  return {records,otherRecords,audit,auditTruncated,untrusted,websiteSync,duplicates,otherDuplicateCount,
+    possibleRepeats,visited,pages,ambiguous,excluded,complete,cutoff,now};
 }
 export function buildWhopReport(scan,days,top=0){
   // Prefer stable Discord IDs. Only reconcile plain names that *another
   // payment-log Customer field* explicitly pairs with exactly one ID.
   // Never guess from a current server nickname or arbitrary message mention.
   const byAlias=new Map();
-  for(const record of scan.records){
+  for(const record of [...scan.records,...(scan.otherRecords||[])]){
     const {customer}=record;
     if(!customer.id || !customer.alias)continue;
     const aliases=byAlias.get(customer.alias)||new Set();aliases.add(customer.id);byAlias.set(customer.alias,aliases);
@@ -294,6 +327,22 @@ export function buildWhopReport(scan,days,top=0){
     const id=[...ids][0];reconciled++;
     return {...entry,customer:{...customer,id,label:`<@${id}>`,verified:false,matchSource:'matching explicit Customer alias in another payment log'}};
   });
+  const reconcile=entry=>{
+    const customer=entry.customer;
+    if(customer.id||!customer.alias)return entry;
+    const ids=byAlias.get(customer.alias);
+    if(!ids||ids.size!==1)return entry;
+    const id=[...ids][0];
+    return {...entry,customer:{...customer,id,label:`<@${id}>`,verified:false,matchSource:'matching explicit Customer alias in another payment log'}};
+  };
+  const otherRows=(scan.otherRecords||[]).map(reconcile);
+  const otherByBuyer=new Map();
+  for(const entry of otherRows){
+    const key=entry.customer.id||`name:${entry.customer.label.toLowerCase()}`;
+    const found=otherByBuyer.get(key)||{cents:0,count:0,methods:new Set()};
+    found.cents+=entry.amountCents;found.count++;found.methods.add(entry.provider);
+    otherByBuyer.set(key,found);
+  }
   const buyers=new Map();
   for(const entry of rows){
     const key=entry.customer.id||`name:${entry.customer.label.toLowerCase()}`;
@@ -308,6 +357,7 @@ export function buildWhopReport(scan,days,top=0){
   const keys=new Set(selected.map(v=>v.id||`name:${v.label.toLowerCase()}`));
   const selectedPayments=rows.filter(p=>keys.has(p.customer.id||`name:${p.customer.label.toLowerCase()}`));
   const total=rows.reduce((sum,p)=>sum+p.amountCents,0);
+  const otherTotal=otherRows.reduce((sum,p)=>sum+p.amountCents,0);
   const money=cents=>'US$'+(cents/100).toFixed(2);
   const preview=selected.slice(0,15).map((v,i)=>`${i+1}. ${defang(v.label)} — ${money(v.cents)} (${v.count} payment${v.count!==1?'s':''})`).join('\n');
   const note=(scan.complete?'Reached the requested range of *available* Discord messages. Deleted/unlogged payments cannot be recovered here.':'**PARTIAL SCAN:** the page/payment cap was reached before all history could be checked. Rankings and totals may change with older logs.')+
@@ -317,12 +367,21 @@ export function buildWhopReport(scan,days,top=0){
   const scope=requestedCount?`Requested top ${requestedCount}; found ${selected.length} of ${grouped.length} identified buyers.`:`All ${grouped.length} identified buyers included.`;
   const summary=[`**Whop buyer report — ${period}**`,
     `Range: ${range}.`,
-    `**${grouped.length} identifiable buyer groups · ${scan.records.length} qualifying Whop log entries · ${money(total)} provisional scanned total**`,
+    `**${grouped.length} identifiable buyer groups · ${scan.records.length} qualifying Whop log entries · ${money(total)} provisional Whop-only total**`,
+    `**Other completed USD payment logs:** ${otherRows.length} entries (${money(otherTotal)}), NOT added to Whop totals. Combined across these two groups: ${money(total+otherTotal)}. This is not a verified settlement or necessarily the same basis as /profile.`,
     scope,`Scanned ${scan.visited} recent messages across ${scan.pages} pages. ${scan.ambiguous||0} Whop-related entries lacked proof/fields; ${scan.untrusted||0} possible payment entries had unapproved log authors; ${scan.websiteSync||0} website-sync payments lacked proof they used Whop; ${scan.duplicates||0} provider-ID duplicate logs counted once; ${scan.possibleRepeats||0} checkout repeat(s) counted provisionally and flagged for review; ${reconciled} name-only payments joined to an explicit ID alias.`,note,
     selected.length?`**Highest-paying buyers by USD spent**\n${preview}`:'**No verified Whop payment entries were found.**',
     `The attached CSVs include ${selected.length} selected buyer groups and payment evidence. Name-only matches to another log are provisional. Payment author exclusions and missing-method entries are in the review CSV.`,
     'Rankings reflect qualifying Discord payment logs, not independently reconciled Whop settlements. See skipped/review CSV for omissions. Deleted logs or unrecognized payment entries cannot be included.'];
-  const buyersCsv=csv([['rank','buyer','discord_user_id','usd_total','payment_count','id_verified'],...selected.map((x,i)=>[i+1,x.label,x.id,(x.cents/100).toFixed(2),x.count,x.verified?'yes':'no'])]);
+  // Whop report remains Whop-only. Extra columns show other USD log payments
+  // for the same established identity, making apparent /profile differences visible.
+  const buyersCsv=csv([['rank','buyer','discord_user_id','whop_usd_total','whop_payment_count','id_verified',
+    'other_completed_usd_logs_total','other_usd_log_count','combined_usd_log_total','other_method_labels_NOT_verified_Whop'],
+    ...selected.map((x,i)=>{
+      const extra=otherByBuyer.get(x.id||`name:${x.label.toLowerCase()}`);
+      return [i+1,x.label,x.id,(x.cents/100).toFixed(2),x.count,x.verified?'yes':'no',
+        ((extra?.cents||0)/100).toFixed(2),extra?.count||0,((x.cents+(extra?.cents||0))/100).toFixed(2),[...(extra?.methods||[])].join(' | ')];
+    })]);
   const paymentsCsv=csv([['logged_at_utc','buyer','discord_user_id','usd_paid','transaction_reference','provider_payment_key','discord_log_message'],...selectedPayments.map(x=>[nowUtc(x.date),x.customer.label,x.customer.id,(x.amountCents/100).toFixed(2),x.txnId,x.uniquePaymentKey||'',x.link])]);
   const auditCsv=csv([['reason','timestamp_utc','author_bot_id','discord_log_message','message_excerpt'],...(scan.audit||[]).slice(0,MAX_REPORT_CSV_ROWS).map(a=>[a.reason,a.timestamp,a.authorId,a.link,a.snippet])]);
   return {summary:summary.join('\n').slice(0,1960),buyersCsv,paymentsCsv,auditCsv,auditCount:(scan.audit||[]).length,
@@ -331,7 +390,10 @@ export function buildWhopReport(scan,days,top=0){
 
 export function setupWhopReports({client,guildId,adminIds=[],ticketBotId='',paymentLogChannelId='',logger=console,getState=null,persist=null}={}){
   const allowed=new Set(adminIds.map(String).filter(x=>SNOWFLAKE.test(x)));
-  const trusted=new Set([ticketBotId,...String(process.env.PAYMENT_LOG_AUTHOR_IDS||'').split(',')].map(x=>clean(x)).filter(x=>SNOWFLAKE.test(x)));
+  // Both bot IDs confirmed by the Bloxburg Store administrator; retain any
+  // existing ticket bot ID and optional additional log authors as well.
+  const trusted=new Set([ticketBotId,...STORE_PAYMENT_LOG_BOT_IDS,
+    ...String(process.env.PAYMENT_LOG_AUTHOR_IDS||'').split(',')].map(x=>clean(x)).filter(x=>SNOWFLAKE.test(x)));
   const busy=new Set();
   const recentRequests=new Map();
   function remember(userId,days,top){
@@ -423,7 +485,12 @@ export function setupWhopReports({client,guildId,adminIds=[],ticketBotId='',paym
       await ack(extraFailure
         ?'Whop buyer CSVs sent privately to your DMs, but the additional ranking messages were not all delivered. The CSV contains the selected buyers.'
         :'Whop buyer report sent privately to your DMs.').catch(e=>logger.warn?.('[WHOP REPORT] Public acknowledgement failed',clean(e?.message||e)));
-      logger.info?.('[WHOP REPORT] delivered',JSON.stringify({adminId:id,days:days===null?'lifetime':days,requestedTop:top,pages:scan.pages,buyers:report.buyerCount,selected:report.selectedCount,payments:report.paymentCount,complete:scan.complete,ambiguous:scan.ambiguous,untrusted:scan.untrusted,websiteSync:scan.websiteSync,duplicates:scan.duplicates,possibleRepeats:scan.possibleRepeats,auditTruncated:scan.auditTruncated}));
+      logger.info?.('[WHOP REPORT] delivered',JSON.stringify({adminId:id,days:days===null?'lifetime':days,
+        requestedTop:top,pages:scan.pages,buyers:report.buyerCount,selected:report.selectedCount,
+        whopPayments:report.paymentCount,otherUsdPaymentLogs:scan.otherRecords?.length||0,
+        complete:scan.complete,ambiguous:scan.ambiguous,untrusted:scan.untrusted,
+        websiteSync:scan.websiteSync,duplicates:scan.duplicates,possibleRepeats:scan.possibleRepeats,
+        otherDuplicateCount:scan.otherDuplicateCount,auditTruncated:scan.auditTruncated}));
     }catch(error){
       const problem=clean(error?.message||error).slice(0,260);
       logger.error?.('[WHOP REPORT] failed',problem);
