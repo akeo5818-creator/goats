@@ -8,17 +8,21 @@ const MAX_PAGES = 160; // Bounded scans for recent-history requests.
 const MAX_LIFETIME_PAGES = Math.max(160, Math.min(2000, Number(process.env.WHOP_MAX_LIFETIME_PAGES || 1000) || 1000));
 const REPORT_CONTEXT_TTL = 2 * 60 * 60 * 1000;
 const MAX_REQUESTED_BUYERS = 1000;
-const MAX_MATCHES = 12000;
+const MAX_MATCHES = Math.max(12000,Math.min(100000,Number(process.env.WHOP_MAX_MATCHES||50000)||50000));
+// The audit is intentionally bounded separately from the scan. Report when truncated.
+const MAX_AUDIT_ROWS = 5000;
+const MAX_REPORT_CSV_ROWS = 15000;
+
 const INTENT = /\b(?:buyers?|payers?|customers?|spenders?|people who (?:have )?paid|who paid|paid users?|purchases?|payments?)\b/i;
 const ACTION = /\b(?:list|find|show|send|give|pull|export|fetch|collect|check|report|get|who|all|tell)\b/i;
 const REFUND = /\b(?:refunded|refund completed|chargeback|chargeback received|payment reversed|reversed payment|voided|cancelled|canceled|failed|declined|pending|awaiting payment|invoice created)\b/i;
-const POSITIVE = /\b(?:payment logged|payment received|payment successful|payment succeeded|payment completed|payment confirmed|paid order|completed purchase|purchase successful|paid invoice|sale logged|order paid)\b/i;
-const FIELDS_AMOUNT = /^(?:paid\s*)?(?:amount|total paid|usd amount|payment total|charged amount|payment amount|price)$/i;
-const FIELDS_BUYER = /^(?:customer|buyer|discord user|discord member|member|user|paid by|purchaser)$/i;
-const FIELDS_METHOD = /^(?:payment method|method|processor|payment provider|provider|payment gateway)$/i;
+const POSITIVE = /\b(?:payment logged|payment received|payment verified|payment paid|payment captured|payment successful|payment succeeded|payment completed|payment confirmed|successful payment|paid successfully|paid order|completed purchase|purchase completed|purchase successful|paid invoice|sale logged|order paid)\b/i;
+const FIELDS_AMOUNT = /^(?:paid\s*)?(?:amount|amount paid|amount paid usd|usd paid|total|total usd|total paid|usd amount|payment total|charged amount|payment amount|price)$/i;
+const FIELDS_BUYER = /^(?:customer|customer name|customer username|buyer|buyer name|buyer username|discord user|discord username|discord member|discord id|member|user|user id|username|paid by|purchaser)$/i;
+const FIELDS_METHOD = /^(?:payment method|payment type|method|processor|payment processor|payment provider|provider|payment gateway)$/i;
 const FIELDS_STATUS = /^(?:status|payment status|transaction status)$/i;
 const FIELDS_DATE = /^(?:paid at|payment date|transaction date|logged at|date)$/i;
-const FIELDS_TXN = /^(?:transaction id|payment id|order id|checkout id|invoice id|details|reference)$/i;
+const FIELDS_TXN = /^(?:transaction id|payment id|whop payment id|provider payment id|order id|checkout id|invoice id|details|reference)$/i;
 function clean(v) {return String(v ?? '').replace(/\u200b/g,'').trim();}
 function defang(v) {return clean(v).replace(/@everyone/gi,'@ everyone').replace(/@here/gi,'@ here');}
 function nowUtc(ms) {return new Date(ms).toISOString().replace('T',' ').slice(0,16)+' UTC';}
@@ -29,7 +33,12 @@ function escapeCsv(value) {
   return '"'+safe.replace(/"/g,'""')+'"';
 }
 function csv(rows) {return '\ufeff'+rows.map(row=>row.map(escapeCsv).join(',')).join('\r\n')+'\r\n';}
-function normalizeField(s) {return clean(s).replace(/[*_`#:]/g,'').replace(/\s+/g,' ').toLowerCase();}
+function normalizeField(s) {
+  // Discord cards often use bold headings and emojis (e.g. **💵 Amount**).
+  return clean(s).normalize('NFKD').replace(/[\u0300-\u036f]/g,'')
+    .replace(/[^a-zA-Z0-9 ]+/g,' ').replace(/\s+/g,' ').trim().toLowerCase();
+}
+const KNOWN_FIELD = /^(?:customer|customer name|customer username|buyer|buyer name|buyer username|discord user|discord username|discord member|discord id|member|user|user id|username|paid by|purchaser|payment method|payment type|method|processor|payment processor|payment provider|provider|payment gateway|amount|amount paid|amount paid usd|usd paid|total|total usd|total paid|usd amount|payment total|charged amount|payment amount|price|status|payment status|transaction status|paid at|payment date|transaction date|logged at|date|transaction id|payment id|whop payment id|provider payment id|order id|checkout id|invoice id|details|reference)$/;
 function extractComponentText(items) {
   const out=[]; let count=0;
   function visit(node,depth=0){
@@ -57,16 +66,18 @@ function flatten(message){
   }
   for(const item of extractComponentText((message.components||[]).map(v=>v.toJSON?.()||v)))pieces.push(item);
   const text=pieces.filter(Boolean).join('\n').slice(0,28000);
-  // Components V2 uses separate bold labels and values; parse explicitly only known labels.
-  const known=/^(customer|buyer|discord user|discord member|member|user|paid by|purchaser|payment method|method|processor|payment provider|provider|payment gateway|amount|total paid|usd amount|payment total|charged amount|payment amount|price|status|payment status|transaction status|paid at|payment date|transaction date|logged at|date|transaction id|payment id|order id|checkout id|invoice id|details|reference)$/i;
+  // Components V2 can encode "label\nvalue", "**label**\nvalue",
+  // "label: value", or inline Markdown with a heading emoji.
   const lines=text.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
   for(let i=0;i<lines.length;i++){
-    const label=normalizeField(lines[i]);
-    if(known.test(label) && lines[i+1] && !known.test(normalizeField(lines[i+1])))fields.push({key:label,value:lines[i+1]});
-    const kv=lines[i].match(/^\*\*([^*]{3,40})\*\*\s*:\s*(.+)$/);
-    if(kv && known.test(normalizeField(kv[1])))fields.push({key:normalizeField(kv[1]),value:kv[2]});
-    const textKv=lines[i].match(/^([^:]{3,35}):\s*(.+)$/);
-    if(textKv && known.test(normalizeField(textKv[1])))fields.push({key:normalizeField(textKv[1]),value:textKv[2]});
+    const line=lines[i];
+    const key=normalizeField(line);
+    if(KNOWN_FIELD.test(key) && lines[i+1] && !KNOWN_FIELD.test(normalizeField(lines[i+1])))
+      fields.push({key,value:lines[i+1]});
+    const sep=line.match(/^[*`_\s]*([^:\n]{2,45}?)[*`_\s]*\s*:\s*(.+)$/);
+    if(sep){const k=normalizeField(sep[1]);if(KNOWN_FIELD.test(k))fields.push({key:k,value:clean(sep[2])});}
+    const inline=line.match(/^\*\*([^*]{2,45})\*\*\s+(.+)$/);
+    if(inline){const k=normalizeField(inline[1]);if(KNOWN_FIELD.test(k))fields.push({key:k,value:clean(inline[2])});}
   }
   const field=re=>fields.find(f=>re.test(f.key))?.value||'';
   return {text,titles:titles.join(' '),field};
@@ -87,10 +98,14 @@ function buyer(value){
   const mentions=[...new Set([...text.matchAll(/<@!?(\d{16,22})>/g)].map(m=>m[1]))];
   if(mentions.length>1)return null; // Never guess which of two mentioned people paid.
   const mention=mentions[0]||text.match(/\b(?:discord\s+id|user\s+id)\s*[:#]?\s*(\d{16,22})\b/i)?.[1];
-  if(mention)return {id:mention,label:`<@${mention}>`,verified:true};
+  if(mention){
+    const alias=text.replace(/<@!?\d{16,22}>/g,'').replace(/\b(?:discord\s+id|user\s+id)\s*[:#]?\s*\d{16,22}\b/gi,'')
+      .replace(/[()[\]{}]/g,' ').replace(/^\s*@/,'').replace(/\s+/g,' ').trim().toLowerCase();
+    return {id:mention,label:`<@${mention}>`,verified:true,alias:alias.length>=3&&alias.length<=70?alias:''};
+  }
   const plain=text.replace(/^\s*@[\s]*/,'@').replace(/\[.*?\]/g,'').trim().slice(0,100);
   if(!plain || /^(?:none|unknown|n\/a|anonymous|customer|user)$/i.test(plain))return null;
-  return {id:'',label:defang(plain),verified:false};
+  return {id:'',label:defang(plain),verified:false,alias:plain.replace(/^@/,'').trim().toLowerCase()};
 }
 function getTransactionId(text,record){
   const labelled=record.field(FIELDS_TXN);
@@ -100,6 +115,30 @@ function getTransactionId(text,record){
   if(explicit)return explicit[1];
   const match=String(text||'').match(/\b(?:whop[_-](?:pay|order|checkout|invoice)[_-][A-Za-z0-9_-]{5,80}|CHK-[A-Za-z0-9_-]{6,80}|BS-[A-Za-z0-9_-]{4,80})\b/i);
   return match?.[0]||'';
+}
+// Only a provider *payment/transaction* ID establishes duplicate financial events.
+// CHK-/BS- references may be order/checkout identifiers reused for installments.
+function uniquePaymentKey(f) {
+  const fields=[];
+  for(const label of ['payment id','transaction id','whop payment id','provider payment id']){
+    const value=f.field(new RegExp('^'+label+'$','i'));
+    if(value)fields.push(value);
+  }
+  const explicit=fields.join(' ').match(/\b([A-Za-z0-9][A-Za-z0-9_-]{7,90})\b/);
+  if(explicit)return 'payment:'+explicit[1].toLowerCase();
+  const inline=f.text.match(/\b(?:(?:whop|provider)\s+)?(?:payment|transaction)\s+(?:id|reference|number)\s*[:#-]\s*([A-Za-z0-9][A-Za-z0-9_-]{7,90})\b/i);
+  if(inline)return 'payment:'+inline[1].toLowerCase();
+  const provider=f.text.match(/\b(?:whop[_-](?:pay|payment|transaction)[_-][A-Za-z0-9_-]{5,90})\b/i);
+  return provider?'payment:'+provider[0].toLowerCase():'';
+}
+function compactEvidence(msg,guildId,reason) {
+  return {reason,authorId:String(msg.author?.id||''),link:`https://discord.com/channels/${guildId}/${msg.channelId}/${msg.id}`,
+    timestamp:new Date(Number(msg.createdTimestamp)||Date.now()).toISOString(),snippet:flatten(msg).text.slice(0,260).replace(/\s+/g,' ')};
+}
+function paymentLike(msg) {
+  const main=clean(msg.content)+' '+(msg.embeds||[]).map(x=>x.title||'').join(' ');
+  if(/payment|paid|order|checkout|whop|history sync/i.test(main))return true;
+  return (msg.components||[]).some(x=>/payment logged|whop/i.test(String(x?.content||x?.toJSON?.()?.content||'')));
 }
 function timestampFromField(value){
   const s=clean(value);
@@ -119,7 +158,8 @@ export function parseWhopPayment(message, guildId, cutoff, now=Date.now(), appro
   // Explicit non-Whop processors are authoritative even if an unrelated
   // detail mentions Whop (e.g. a comparison or historical comment).
   if(method && /\b(?:paypal|crypto|nowpayments|stripe|cashapp|robux|bank transfer)\b/i.test(method) && !/\bwhop\b/i.test(method))return null;
-  const hasWhop= /\bwhop\b/i.test(method) || /\bwhop\b/i.test(f.text);
+  const hasWhop=/\bwhop\b/i.test(method) || /\b(?:whop\s+(?:checkout|payment|invoice|receipt|order)|paid\s+(?:via|through|using)\s+whop|whop[_-](?:pay|payment|checkout|order|invoice)[_-])/i.test(f.text);
+  // A passing mention of Whop in another provider's notes is not payment verification.
   if(!hasWhop)return null;
   const status=f.field(FIELDS_STATUS);
   if(REFUND.test(status) || REFUND.test(f.titles))return null;
@@ -135,12 +175,12 @@ export function parseWhopPayment(message, guildId, cutoff, now=Date.now(), appro
   if(stamp<cutoff || stamp>now+2*60*60_000)return null;
   const txnId=getTransactionId(f.text,f);
   const link=`https://discord.com/channels/${guildId}/${message.channelId}/${message.id}`;
-  return {record:{date:stamp,customer,amountCents:price,txnId,link,sourceMessageId:message.id}};
+  return {record:{date:stamp,customer,amountCents:price,txnId,uniquePaymentKey:uniquePaymentKey(f),link,sourceMessageId:message.id}};
 }
 export function isWhopBuyerRequest(text,channelName=''){
   const raw=clean(text).replace(/^\s*<@!?\d{16,22}>\s*/,'');
   if(!ACTION.test(raw)||!INTENT.test(raw))return false;
-  const context=/\bwhop\b|\bpayment[- ]logs?\b|<#\d{16,22}>/i.test(raw) || normalizeField(channelName)==='payment-logs';
+  const context=/\bwhop\b|\bpayment[- ]logs?\b|<#\d{16,22}>/i.test(raw) || normalizeField(channelName)==='payment logs';
   return context;
 }
 export function hasExplicitPeriod(text){
@@ -172,66 +212,121 @@ function strongStandaloneRevision(text){
 }
 export async function scanWhopChannel(channel,{days=21,now=Date.now(),maxPages=MAX_PAGES,guildId,approvedBotIds=new Set()}={}){
   const cutoff=days===null ? 0 : now-days*DAY_MS;
-  let before,visited=0,pages=0,ambiguous=0,excluded=0,complete=false;
-  const records=[];const seen=new Set();
+  let before,visited=0,pages=0,ambiguous=0,excluded=0,complete=false,duplicates=0,untrusted=0,websiteSync=0,possibleRepeats=0;
+  let auditTruncated=false;
+  const records=[],audit=[],seenPayments=new Set(),seenCheckoutEvents=new Set();
+  const appendAudit=(msg,reason)=>{
+    if(audit.length<MAX_AUDIT_ROWS)audit.push(compactEvidence(msg,guildId,reason));
+    else auditTruncated=true;
+  };
   for(let page=0;page<maxPages;page++){
     const batch=await channel.messages.fetch({limit:100,...(before?{before}:{})});
-    const arr=[...(batch?.values?.()||[])].sort((a,b)=>Number(b.createdTimestamp||0)-Number(a.createdTimestamp||0) || (BigInt(b.id)>BigInt(a.id)?1:-1));
+    const arr=[...(batch?.values?.()||[])].sort((a,b)=>BigInt(a.id)>BigInt(b.id)?-1:1);
     if(!arr.length){complete=true;break;}
     pages++;let oldest=Infinity;
     for(const msg of arr){
       const stamp=Number(msg.createdTimestamp||0);oldest=Math.min(oldest,stamp);
       if(stamp<cutoff)continue;
       visited++;
+      if(!msg.author?.bot || (approvedBotIds.size&&!approvedBotIds.has(String(msg.author.id)))){
+        if(paymentLike(msg)){untrusted++;appendAudit(msg,'NOT COUNTED: author is not an approved payment-log bot. Check PAYMENT_LOG_AUTHOR_IDS.');}
+        excluded++;continue;
+      }
       const parsed=parseWhopPayment(msg,guildId,cutoff,now,approvedBotIds);
-      if(!parsed){excluded++;continue;}
-      if(parsed.ambiguous){ambiguous++;continue;}
+      if(!parsed){
+        excluded++;
+        // Website-history logs may be Whop, but cannot be assumed so without a
+        // verified processor marker. Give the owner an evidence link for review.
+        if(paymentLike(msg)){
+          const f=flatten(msg);
+          const method=f.field(FIELDS_METHOD);
+          if(/website history sync|website order|website checkout/i.test(method)){
+            websiteSync++;appendAudit(msg,'NOT COUNTED: website history payment method does not identify Whop.');
+          }
+        }
+        continue;
+      }
+      if(parsed.ambiguous){ambiguous++;appendAudit(msg,'NOT COUNTED: '+parsed.ambiguous);continue;}
       const {record}=parsed;
-      const key=record.txnId?`txn:${record.txnId.toLowerCase()}`:`msg:${record.sourceMessageId}`;
-      if(seen.has(key))continue;
-      seen.add(key);records.push(record);
+      // Different successful payments under one checkout/order MUST remain
+      // separate. Only provider-level payment IDs can dedupe mirrored log events.
+      const key=record.uniquePaymentKey;
+      if(key && seenPayments.has(key)){duplicates++;appendAudit(msg,'DUPLICATE provider payment ID (counted once): '+key);continue;}
+      if(key)seenPayments.add(key);
+      // Same checkout, same buyer and amount can be a mirrored log OR a second
+      // real payment. Keep it in the provisional ranking, but highlight it.
+      if(!key && /^(?:CHK-|BS-)/i.test(record.txnId||'')){
+        const checkout=`${record.txnId.toLowerCase()}:${record.customer.id||record.customer.label.toLowerCase()}:${record.amountCents}`;
+        if(seenCheckoutEvents.has(checkout)){
+          possibleRepeats++;
+          appendAudit(msg,'COUNTED PROVISIONALLY: repeated checkout/order ID, buyer and amount. Confirm whether duplicate log or separate payment.');
+        }
+        seenCheckoutEvents.add(checkout);
+      }
+      records.push(record);
       if(records.length>=MAX_MATCHES)break;
     }
     if(records.length>=MAX_MATCHES)break;
     if(arr.length<100||oldest<cutoff){complete=true;break;}
-    // Page by the smallest Discord Snowflake ID, independent of parsed/logged timestamps.
     const oldestId=arr.reduce((min,m)=>BigInt(m.id)<BigInt(min)?m.id:min,arr[0].id);
     if(before===oldestId)break;
     before=oldestId;
   }
   records.sort((a,b)=>a.date-b.date);
-  return {records,visited,pages,ambiguous,excluded,complete,cutoff,now};
+  return {records,audit,auditTruncated,untrusted,websiteSync,duplicates,possibleRepeats,visited,pages,ambiguous,excluded,complete,cutoff,now};
 }
 export function buildWhopReport(scan,days,top=0){
+  // Prefer stable Discord IDs. Only reconcile plain names that *another
+  // payment-log Customer field* explicitly pairs with exactly one ID.
+  // Never guess from a current server nickname or arbitrary message mention.
+  const byAlias=new Map();
+  for(const record of scan.records){
+    const {customer}=record;
+    if(!customer.id || !customer.alias)continue;
+    const aliases=byAlias.get(customer.alias)||new Set();aliases.add(customer.id);byAlias.set(customer.alias,aliases);
+  }
+  let reconciled=0;
+  const rows=scan.records.map(entry=>{
+    const customer=entry.customer;
+    if(customer.id || !customer.alias)return entry;
+    const ids=byAlias.get(customer.alias);
+    if(!ids || ids.size!==1)return entry;
+    const id=[...ids][0];reconciled++;
+    return {...entry,customer:{...customer,id,label:`<@${id}>`,verified:false,matchSource:'matching explicit Customer alias in another payment log'}};
+  });
   const buyers=new Map();
-  for(const entry of scan.records){
+  for(const entry of rows){
     const key=entry.customer.id||`name:${entry.customer.label.toLowerCase()}`;
     const found=buyers.get(key)||{id:entry.customer.id,label:entry.customer.label,verified:entry.customer.verified,cents:0,count:0};
     found.cents+=entry.amountCents;found.count++;
+    found.verified ||= Boolean(entry.customer.verified);
     buyers.set(key,found);
   }
   const grouped=[...buyers.values()].sort((a,b)=>b.cents-a.cents||a.label.localeCompare(b.label));
   const requestedCount=Number.isSafeInteger(top)&&top>0 ? Math.min(top,MAX_REQUESTED_BUYERS) : 0;
   const selected=requestedCount ? grouped.slice(0,requestedCount) : grouped;
   const keys=new Set(selected.map(v=>v.id||`name:${v.label.toLowerCase()}`));
-  const selectedPayments=scan.records.filter(p=>keys.has(p.customer.id||`name:${p.customer.label.toLowerCase()}`));
-  const total=scan.records.reduce((sum,p)=>sum+p.amountCents,0);
+  const selectedPayments=rows.filter(p=>keys.has(p.customer.id||`name:${p.customer.label.toLowerCase()}`));
+  const total=rows.reduce((sum,p)=>sum+p.amountCents,0);
   const money=cents=>'US$'+(cents/100).toFixed(2);
   const preview=selected.slice(0,15).map((v,i)=>`${i+1}. ${defang(v.label)} — ${money(v.cents)} (${v.count} payment${v.count!==1?'s':''})`).join('\n');
-  const note=scan.complete?'Scanned through the requested range of available Discord log messages.':'**PARTIAL SCAN:** the page/payment cap was reached before all history could be checked. Rankings and totals may change with older logs.';
+  const note=(scan.complete?'Reached the requested range of *available* Discord messages. Deleted/unlogged payments cannot be recovered here.':'**PARTIAL SCAN:** the page/payment cap was reached before all history could be checked. Rankings and totals may change with older logs.')+
+    (scan.auditTruncated?' **REVIEW CSV ALSO PARTIAL:** exceeded audit-row cap; skipped entries are summarized but not all exported.':'');
   const period=days===null?'lifetime (all available payment-log history)':`last ${days} days`;
   const range=days===null?`All available logs through ${nowUtc(scan.now)}`:`${nowUtc(scan.cutoff)} to ${nowUtc(scan.now)}`;
   const scope=requestedCount?`Requested top ${requestedCount}; found ${selected.length} of ${grouped.length} identified buyers.`:`All ${grouped.length} identified buyers included.`;
   const summary=[`**Whop buyer report — ${period}**`,
     `Range: ${range}.`,
-    `**${grouped.length} buyers · ${scan.records.length} identified Whop log payments · ${money(total)} scanned total**`,
-    scope,`Scanned ${scan.visited} recent messages across ${scan.pages} pages. ${scan.ambiguous} Whop-related messages skipped as unverified.`,note,
+    `**${grouped.length} identifiable buyer groups · ${scan.records.length} qualifying Whop log entries · ${money(total)} provisional scanned total**`,
+    scope,`Scanned ${scan.visited} recent messages across ${scan.pages} pages. ${scan.ambiguous||0} Whop-related entries lacked proof/fields; ${scan.untrusted||0} possible payment entries had unapproved log authors; ${scan.websiteSync||0} website-sync payments lacked proof they used Whop; ${scan.duplicates||0} provider-ID duplicate logs counted once; ${scan.possibleRepeats||0} checkout repeat(s) counted provisionally and flagged for review; ${reconciled} name-only payments joined to an explicit ID alias.`,note,
     selected.length?`**Highest-paying buyers by USD spent**\n${preview}`:'**No verified Whop payment entries were found.**',
-    `The attached CSVs include ${selected.length} selected buyers and their payment evidence. Plain usernames are unverified; only Discord IDs are verified for identity.`,
-    'Rankings reflect matching Discord payment logs, not independent Whop settlement verification. Deleted logs or unrecognized payment entries cannot be included.'];
+    `The attached CSVs include ${selected.length} selected buyer groups and payment evidence. Name-only matches to another log are provisional. Payment author exclusions and missing-method entries are in the review CSV.`,
+    'Rankings reflect qualifying Discord payment logs, not independently reconciled Whop settlements. See skipped/review CSV for omissions. Deleted logs or unrecognized payment entries cannot be included.'];
   const buyersCsv=csv([['rank','buyer','discord_user_id','usd_total','payment_count','id_verified'],...selected.map((x,i)=>[i+1,x.label,x.id,(x.cents/100).toFixed(2),x.count,x.verified?'yes':'no'])]);
-  const paymentsCsv=csv([['logged_at_utc','buyer','discord_user_id','usd_paid','transaction_reference','discord_log_message'],...selectedPayments.map(x=>[nowUtc(x.date),x.customer.label,x.customer.id,(x.amountCents/100).toFixed(2),x.txnId,x.link])]);
-  return {summary:summary.join('\n').slice(0,1960),buyersCsv,paymentsCsv,buyerCount:grouped.length,paymentCount:scan.records.length,ranked:selected,selectedCount:selected.length,complete:scan.complete};
+  const paymentsCsv=csv([['logged_at_utc','buyer','discord_user_id','usd_paid','transaction_reference','provider_payment_key','discord_log_message'],...selectedPayments.map(x=>[nowUtc(x.date),x.customer.label,x.customer.id,(x.amountCents/100).toFixed(2),x.txnId,x.uniquePaymentKey||'',x.link])]);
+  const auditCsv=csv([['reason','timestamp_utc','author_bot_id','discord_log_message','message_excerpt'],...(scan.audit||[]).slice(0,MAX_REPORT_CSV_ROWS).map(a=>[a.reason,a.timestamp,a.authorId,a.link,a.snippet])]);
+  return {summary:summary.join('\n').slice(0,1960),buyersCsv,paymentsCsv,auditCsv,auditCount:(scan.audit||[]).length,
+    auditTruncated:scan.auditTruncated,buyerCount:grouped.length,paymentCount:scan.records.length,ranked:selected,selectedCount:selected.length,complete:scan.complete,reconciled};
 }
 
 export function setupWhopReports({client,guildId,adminIds=[],ticketBotId='',paymentLogChannelId='',logger=console,getState=null,persist=null}={}){
@@ -311,6 +406,7 @@ export function setupWhopReports({client,guildId,adminIds=[],ticketBotId='',paym
       const files=[
         {attachment:Buffer.from(report.buyersCsv,'utf8'),name:`whop-buyers-${suffix}.csv`},
         {attachment:Buffer.from(report.paymentsCsv,'utf8'),name:`whop-payment-evidence-${suffix}.csv`},
+        {attachment:Buffer.from(report.auditCsv,'utf8'),name:`whop-skipped-and-review-${suffix}.csv`},
       ];
       // Confirm only when the actual DM succeeds. Reports never go into the guild.
       await user.send({content:report.summary,files,allowedMentions:{parse:[]}});
@@ -327,7 +423,7 @@ export function setupWhopReports({client,guildId,adminIds=[],ticketBotId='',paym
       await ack(extraFailure
         ?'Whop buyer CSVs sent privately to your DMs, but the additional ranking messages were not all delivered. The CSV contains the selected buyers.'
         :'Whop buyer report sent privately to your DMs.').catch(e=>logger.warn?.('[WHOP REPORT] Public acknowledgement failed',clean(e?.message||e)));
-      logger.info?.('[WHOP REPORT] delivered',JSON.stringify({adminId:id,days:days===null?'lifetime':days,requestedTop:top,pages:scan.pages,buyers:report.buyerCount,selected:report.selectedCount,payments:report.paymentCount,complete:scan.complete,ambiguous:scan.ambiguous}));
+      logger.info?.('[WHOP REPORT] delivered',JSON.stringify({adminId:id,days:days===null?'lifetime':days,requestedTop:top,pages:scan.pages,buyers:report.buyerCount,selected:report.selectedCount,payments:report.paymentCount,complete:scan.complete,ambiguous:scan.ambiguous,untrusted:scan.untrusted,websiteSync:scan.websiteSync,duplicates:scan.duplicates,possibleRepeats:scan.possibleRepeats,auditTruncated:scan.auditTruncated}));
     }catch(error){
       const problem=clean(error?.message||error).slice(0,260);
       logger.error?.('[WHOP REPORT] failed',problem);
